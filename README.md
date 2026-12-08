@@ -2,6 +2,8 @@
 
 让 Claude / Codex / 任何支持 MCP 的 AI 助手，直接用 ExtendScript 在 Adobe Illustrator 里画矢量图。
 
+**[下载 Windows ZIP](https://github.com/caishi490-pixel/adobe-ai-mcp/releases/download/v1.1.0/adobe-ai-mcp-1.1.0-windows.zip)** · [查看 v1.1.0 发布说明](https://github.com/caishi490-pixel/adobe-ai-mcp/releases/tag/v1.1.0)
+
 - 画矩形、椭圆、多边形、星形、直线、任意 SVG 路径、文字
 - 改样式（填充/描边/线宽/不透明度）、移动、缩放、旋转、删除
 - 管理图层与多画板、编组和剪切蒙版、对齐分布、路径查找器
@@ -36,7 +38,7 @@ Adobe Illustrator → app.DoJavaScript(jsx) → 结果写回 → 解析 JSON
 
 ## 安装与配置
 
-在 Windows 解压 ZIP，或将此目录复制到固定位置。保留目录结构，然后按客户端配置，把示例路径替换为解压后 `server.py` 的完整路径。原先已经配置了 `adobe_ai` 时，更新该条目的路径即可。重启客户端后，可调用 `ai_status` 验证连接。
+下载上方的 Windows ZIP 并解压到固定位置，也可以克隆仓库运行源码。保留目录结构，将下方示例替换为实际的 `server.py` 完整路径。已经配置了 `adobe_ai` 时，更新该条目的路径即可。重启客户端后，调用 `ai_status` 验证连接。
 
 **Codex**（`~/.codex/config.toml`）：
 
