@@ -82,6 +82,15 @@ def main():
     call("ai_add_rect", {"x": 0, "y": 0, "width": 900, "height": 600, "fill": "#111827"})
     call("ai_add_ellipse", {"cx": 450, "cy": 280, "rx": 180, "ry": 180,
                             "fill": "#38BDF8", "opacity": 85})
+    arc_text, _ = call("ai_add_path", {
+        "d": "M 330 200 a120 70 0 01240 0 120 70 0 01-240 0 z",
+        "name": "svg_arc_regression",
+        "fill": "none", "stroke": "#FBBF24", "stroke_width": 5,
+    })
+    arc = json.loads(arc_text)
+    assert arc["count"] == 1 and not arc["warnings"], arc
+    for key, value in {"left": 330, "top": 130, "right": 570, "bottom": 270}.items():
+        assert abs(arc["bounds"][key] - value) < 0.02, arc
     call("ai_add_text", {"text": "MCP 通了", "x": 260, "y": 440, "size": 64, "color": "#F9FAFB"})
     _, imgs = call("ai_export", {"path": OUT, "format": "png", "scale": 1.0}, expect_image=True)
 

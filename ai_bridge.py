@@ -8,17 +8,20 @@ adobe-ai-mcp · Illustrator COM 桥（零依赖）
 
 工作原理：
   1. 把 JSX 脚本写到临时文件（UTF-8）
-  2. 调用 scripts/com_bridge.ps1：GetActiveObject / CreateInstance 连上 Illustrator
+  2. 复用 scripts/com_bridge.ps1 的后台进程与 Illustrator COM 连接
   3. DoJavaScript(jsx) 执行，结果写回临时文件
   4. Python 读回结果并解析 JSON
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import queue
 import shutil
 import subprocess
 import tempfile
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PS1_PATH = os.path.join(HERE, "scripts", "com_bridge.ps1")
@@ -36,6 +39,86 @@ class AppNotRunning(BridgeError):
 
 class AppNotInstalled(BridgeError):
     """这台机器上没有装 Adobe Illustrator。"""
+
+
+class _BridgeWorker:
+    """Keep the COM connection warm and serialize calls into Illustrator."""
+
+    def __init__(self):
+        self._process = None
+        self._replies = None
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _read_replies(process, replies):
+        try:
+            for line in process.stdout:
+                replies.put(line.strip())
+        finally:
+            replies.put(None)
+
+    def _start(self):
+        self._replies = queue.Queue()
+        self._process = subprocess.Popen(
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", PS1_PATH, "-Persistent"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            encoding="ascii", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        threading.Thread(
+            target=self._read_replies, args=(self._process, self._replies),
+            daemon=True,
+        ).start()
+
+    def _stop(self, force=False):
+        process, self._process = self._process, None
+        if process is None:
+            return
+        if force and process.poll() is None:
+            process.kill()
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        process.stdout.close()
+
+    def close(self):
+        with self._lock:
+            self._stop()
+
+    def run(self, jsx_path, out_path, auto_launch, timeout):
+        job = json.dumps({"source": jsx_path, "output": out_path, "launch": auto_launch})
+        with self._lock:
+            if self._process is None or self._process.poll() is not None:
+                self._stop()
+                try:
+                    self._start()
+                except OSError as exc:
+                    raise BridgeError("无法启动 PowerShell 桥：" + str(exc)) from exc
+            try:
+                self._process.stdin.write(job + "\n")
+                self._process.stdin.flush()
+                reply = self._replies.get(timeout=timeout)
+            except queue.Empty as exc:
+                self._stop(force=True)
+                raise BridgeError(
+                    "调用 Illustrator 超时（%ss）。如果 Illustrator 正在启动或弹窗，等它就绪后再试。" % timeout
+                ) from exc
+            except OSError as exc:
+                self._stop(force=True)
+                raise BridgeError("PowerShell 桥连接中断：" + str(exc)) from exc
+            if reply != "done":
+                self._stop(force=True)
+                raise BridgeError("PowerShell 桥未完成任务（%s）" % (reply or "进程退出"))
+
+
+_WORKER = _BridgeWorker()
+atexit.register(_WORKER.close)
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +199,25 @@ var __AMI = (function () {
       return c1;
     }
     if (typeof spec === 'object') {
+      if (spec.swatch !== undefined) {
+        var sc = doc().swatches.getByName(String(spec.swatch)).color;
+        if (spec.tint !== undefined) {
+          if (sc.typename !== 'SpotColor' || typeof spec.tint !== 'number' ||
+              !isFinite(spec.tint) || spec.tint < 0 || spec.tint > 100) {
+            throw new Error('tint 只适用于全局色板或专色，取值 0 至 100');
+          }
+          var tint = new SpotColor();
+          tint.spot = sc.spot;
+          tint.tint = spec.tint;
+          return tint;
+        }
+        return sc;
+      }
+      if (spec.gradient !== undefined) {
+        var grad = new GradientColor();
+        grad.gradient = doc().gradients.getByName(String(spec.gradient));
+        return grad;
+      }
       if (spec.hex !== undefined) { return color(spec.hex); }
       if (spec.c !== undefined) {
         var cm = new CMYKColor();
@@ -173,13 +275,15 @@ var __AMI = (function () {
 
   // Illustrator 脚本原生坐标系：原点在画板左下角、y 向上。
   // 对外统一用"画板左上角原点、y 向下"（和 CSS/SVG 直觉一致），在这里换算。
-  function ab(d) { return d.artboards[0].artboardRect; }  // [left, top, right, bottom]
+  function ab(d) { return d.artboards[d.artboards.getActiveArtboardIndex()].artboardRect; }
   function X(d, x) { return ab(d)[0] + Number(x); }
   function Y(d, y) { return ab(d)[1] - Number(y); }
 
-  function boundsOf(d, it) {
-    var b = null;
-    try { b = it.geometricBounds; } catch (e) { b = null; }
+  function boundsOf(d, it, bounds) {
+    var b = bounds || null;
+    if (!b) {
+      try { b = it.geometricBounds; } catch (e) { b = null; }
+    }
     if (!b) { return null; }
     var L = ab(d)[0], T = ab(d)[1];
     return {
@@ -194,10 +298,19 @@ var __AMI = (function () {
 
   function layer(d, name, createIfMissing) {
     if (!name) { return d.activeLayer; }
-    var i;
-    for (i = 0; i < d.layers.length; i++) {
-      if (d.layers[i].name === String(name)) { return d.layers[i]; }
+    function find(layers) {
+      var i, child;
+      for (i = 0; i < layers.length; i++) {
+        if (layers[i].name === String(name)) { return layers[i]; }
+      }
+      for (i = 0; i < layers.length; i++) {
+        child = find(layers[i].layers);
+        if (child) { return child; }
+      }
+      return null;
     }
+    var existing = find(d.layers);
+    if (existing) { return existing; }
     if (createIfMissing) {
       var L = d.layers.add();
       L.name = String(name);
@@ -217,28 +330,95 @@ var __AMI = (function () {
     }
   }
 
-  function parsePathData(str) {
-    var re = /([MmLlHhVvCcSsQqTtAaZz])|(-?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?)/g;
-    var m, toks = [];
-    while ((m = re.exec(str)) !== null) {
-      toks.push(m[1] !== undefined ? m[1] : parseFloat(m[2]));
+  // SVG 2 endpoint-to-center conversion, followed by cubic Bézier segments
+  // spanning at most a quarter turn. Illustrator stores the Bézier handles.
+  function arcToCurves(x, y, rx, ry, rotation, largeArc, sweep, nx, ny, curveTo) {
+    rx = Math.abs(rx);
+    ry = Math.abs(ry);
+    var phi = (rotation % 360) * Math.PI / 180;
+    var cosPhi = Math.cos(phi), sinPhi = Math.sin(phi);
+    var halfX = (x - nx) / 2, halfY = (y - ny) / 2;
+    var u = (cosPhi * halfX + sinPhi * halfY) / rx;
+    var v = (-sinPhi * halfX + cosPhi * halfY) / ry;
+    var radiusScale = Math.sqrt(u * u + v * v);
+    if (radiusScale > 1) {
+      rx *= radiusScale;
+      ry *= radiusScale;
+      u /= radiusScale;
+      v /= radiusScale;
+      radiusScale = 1;
     }
-    var i = 0, cmd = null, cur = null, subs = [], warnings = [];
+
+    var sign = largeArc === sweep ? -1 : 1;
+    var centerOffset = sign * Math.sqrt(Math.max(0, 1 - radiusScale * radiusScale));
+    var centerU = centerOffset * (v / radiusScale);
+    var centerV = -centerOffset * (u / radiusScale);
+    var axisUx = cosPhi * rx, axisUy = sinPhi * rx;
+    var axisVx = -sinPhi * ry, axisVy = cosPhi * ry;
+    var cx = nx + halfX + axisUx * centerU + axisVx * centerV;
+    var cy = ny + halfY + axisUy * centerU + axisVy * centerV;
+    var startU = u - centerU, startV = v - centerV;
+    var endU = -u - centerU, endV = -v - centerV;
+    var theta = Math.atan2(startV, startU);
+    var delta = Math.atan2(startU * endV - startV * endU, startU * endU + startV * endV);
+    if (sweep && delta < 0) { delta += 2 * Math.PI; }
+    if (!sweep && delta > 0) { delta -= 2 * Math.PI; }
+
+    var turns = Math.abs(delta) / (Math.PI / 2);
+    var count = Math.max(1, Math.ceil(turns - 1e-12));
+    var step = delta / count;
+    var handle = 4 / 3 * Math.tan(step / 4);
+    for (var k = 0; k < count; k++) {
+      var nextTheta = theta + step;
+      var cosStart = Math.cos(theta), sinStart = Math.sin(theta);
+      var cosEnd = Math.cos(nextTheta), sinEnd = Math.sin(nextTheta);
+      var ex = k === count - 1 ? nx : cx + axisUx * cosEnd + axisVx * sinEnd;
+      var ey = k === count - 1 ? ny : cy + axisUy * cosEnd + axisVy * sinEnd;
+      curveTo(
+        x + handle * (-axisUx * sinStart + axisVx * cosStart),
+        y + handle * (-axisUy * sinStart + axisVy * cosStart),
+        ex - handle * (-axisUx * sinEnd + axisVx * cosEnd),
+        ey - handle * (-axisUy * sinEnd + axisVy * cosEnd),
+        ex, ey
+      );
+      x = ex; y = ey; theta = nextTheta;
+    }
+  }
+
+  function parsePathData(str) {
+    var number = /[+-]?(?:\d*\.\d+|\d+\.?)(?:[eE][+-]?\d+)?/g;
+    var i = 0, cmd = null, cur = null, subs = [];
     var x = 0, y = 0, sx = 0, sy = 0, prevType = '', prevC = null, prevQ = null;
 
+    function skipSeparators() {
+      while (i < str.length && /[\s,]/.test(str.charAt(i))) { i += 1; }
+    }
     function num() {
-      if (i >= toks.length || typeof toks[i] === 'string') {
-        throw new Error('路径数据不完整（位置 ' + i + '）');
+      skipSeparators();
+      number.lastIndex = i;
+      var match = number.exec(str);
+      if (!match || match.index !== i || !isFinite(Number(match[0]))) {
+        throw new Error('路径数据缺少有效数字（位置 ' + i + '）');
       }
-      var v = toks[i]; i += 1;
-      return v;
+      i = number.lastIndex;
+      return Number(match[0]);
+    }
+    function flag() {
+      skipSeparators();
+      var f = str.charAt(i);
+      if (f !== '0' && f !== '1') {
+        throw new Error('SVG 圆弧标志必须为 0 或 1（位置 ' + i + '）');
+      }
+      i += 1;
+      return f === '1';
     }
     function node(px, py) {
       return { x: px, y: py, inx: null, iny: null, outx: null, outy: null };
     }
     function ensureSub() {
       if (!cur) {
-        cur = { nodes: [node(0, 0)], closed: false };
+        sx = x; sy = y;
+        cur = { nodes: [node(x, y)], closed: false };
         subs.push(cur);
       }
     }
@@ -265,9 +445,12 @@ var __AMI = (function () {
       cur = null;
     }
 
-    while (i < toks.length) {
-      if (typeof toks[i] === 'string') {
-        cmd = toks[i]; i += 1;
+    while (true) {
+      skipSeparators();
+      if (i >= str.length) { break; }
+      var next = str.charAt(i);
+      if (/[a-z]/i.test(next)) {
+        cmd = next; i += 1;
       } else {
         if (!cmd) { throw new Error('SVG 路径必须以命令字母开头（M/m）'); }
         if (cmd === 'Z' || cmd === 'z') { throw new Error('路径数据错误：Z 后面不能直接跟数字'); }
@@ -334,20 +517,23 @@ var __AMI = (function () {
         prevType = 'T'; prevC = null;
         x = tex; y = tey;
       } else if (C === 'A') {
-        var arx = num(), ary = num(), arot = num(), alaf = num(), asf = num(), aex = num(), aey = num();
+        var arx = num(), ary = num(), arot = num(), alaf = flag(), asf = flag(), aex = num(), aey = num();
         if (rel) { aex += x; aey += y; }
-        lineTo(aex, aey);
+        if (x !== aex || y !== aey) {
+          if (arx === 0 || ary === 0) { lineTo(aex, aey); }
+          else { arcToCurves(x, y, arx, ary, arot, alaf, asf, aex, aey, curveTo); }
+        }
         x = aex; y = aey;
         prevType = 'A'; prevC = null; prevQ = null;
-        warnings.push('圆弧命令 A 暂不支持，已按直线连接（可改用 ai_add_ellipse）');
       } else if (C === 'Z') {
         closeSub();
+        x = sx; y = sy;
         prevType = 'Z'; prevC = null; prevQ = null;
       } else {
         throw new Error('不支持的路径命令: ' + cmd);
       }
     }
-    return { subs: subs, warnings: warnings };
+    return { subs: subs, warnings: [] };
   }
 
   function drawPath(d, str, layerName, st, name) {
@@ -436,26 +622,9 @@ def run_jsx(body: str, auto_launch: bool = True, timeout: int | None = None):
     try:
         with open(jsx_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(jsx)
-        cmd = [
-            POWERSHELL, "-NoProfile", "-NonInteractive",
-            "-ExecutionPolicy", "Bypass",
-            "-File", PS1_PATH,
-            "-JsxPath", jsx_path,
-            "-OutPath", out_path,
-        ]
-        if auto_launch:
-            cmd.append("-Launch")
-        try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            raise BridgeError(
-                "调用 Illustrator 超时（%ss）。如果 Illustrator 正在启动或弹窗，等它就绪后再试。" % timeout
-            )
+        _WORKER.run(jsx_path, out_path, auto_launch, timeout)
         if not os.path.exists(out_path):
-            err = (proc.stderr or b"").decode("utf-8", "replace").strip()
-            if not err:
-                err = (proc.stdout or b"").decode("utf-8", "replace").strip()
-            raise BridgeError("PowerShell 桥执行失败（无结果文件）：%s" % (err[:600] or "无输出"))
+            raise BridgeError("PowerShell 桥执行失败（无结果文件）")
         with open(out_path, "r", encoding="utf-8") as f:
             payload = json.loads(f.read())
         if not payload.get("ok"):

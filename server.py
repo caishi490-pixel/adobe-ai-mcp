@@ -17,6 +17,7 @@ import base64
 import json
 import os
 import sys
+import tempfile
 import traceback
 from string import Template
 
@@ -25,9 +26,10 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import ai_bridge  # noqa: E402
+import layout_tools  # noqa: E402
 
 SERVER_NAME = "adobe-ai-mcp"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 DEFAULT_PROTOCOL = "2025-06-18"
 KNOWN_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 PREVIEW_MAX_BYTES = 6 * 1024 * 1024
@@ -97,6 +99,69 @@ def jsx_result(body: str) -> list:
     if isinstance(data, dict) and data.get("ok") is False:
         raise ToolError("Illustrator 报告失败：" + str(data.get("error") or data))
     return [text(json.dumps(data, ensure_ascii=False, indent=1))]
+
+
+def h_layout(name: str, args: dict) -> list:
+    schema = layout_tools.SCHEMAS[name]
+    req(args, *schema["required"])
+    properties = schema["properties"]
+    json_types = {"string": (str,), "boolean": (bool,), "number": (int, float),
+                  "integer": (int,), "array": (list,), "object": (dict,)}
+    for key, value in args.items():
+        if key not in properties:
+            raise ToolError("不支持的参数：" + key)
+        kinds = properties[key].get("type")
+        if isinstance(kinds, str):
+            kinds = [kinds]
+        if kinds and not any(type(value) in json_types[kind] for kind in kinds):
+            raise ToolError("参数 %s 类型应为 %s" % (key, " / ".join(kinds)))
+        choices = properties[key].get("enum")
+        if choices is not None and value not in choices:
+            raise ToolError("参数 %s 必须是 %s" % (key, " / ".join(choices)))
+    preview = name == "ai_preview" or args.get("preview") is True
+    preview_options = {"max_side": 540, "max_bytes": layout_tools.PREVIEW_MAX_BYTES}
+    if name == "ai_preview":
+        side = args.get("max_side", 540)
+        if type(side) is not int or not 160 <= side <= 900:
+            raise ToolError("max_side 必须是 160 至 900 的整数")
+        preview_options.update(max_side=side, board=args.get("board"))
+    try:
+        arguments = json.dumps(args, ensure_ascii=True, allow_nan=False)
+    except ValueError as exc:
+        raise ToolError("参数需要有限数值") from exc
+    body = layout_tools.SCRIPT + "\nvar d = __AMI.doc();\n"
+    if name == "ai_preview":
+        body += "var result = {};\n"
+    else:
+        body += "var result = __LAYOUT[" + J(name) + "](d," + arguments + ");\n"
+    if not preview:
+        return jsx_result(body + "result.ok = true; return __AMI.s(result);")
+    with tempfile.TemporaryDirectory(prefix="adobe_ai_preview_") as directory:
+        path = os.path.join(directory, "preview.png")
+        body += "try { result.preview = __LAYOUT.preview(d," + J(path) + "," + J(preview_options) + "); }"
+        body += "catch (e) { result.preview_error = String(e.message || e); }"
+        body += "result.ok = true; return __AMI.s(result);"
+        data, _meta = ai_bridge.run_jsx(body)
+        raw = None
+        if data.get("preview"):
+            try:
+                with open(path, "rb") as image_file:
+                    raw = image_file.read(layout_tools.PREVIEW_MAX_BYTES + 1)
+                if len(raw) > layout_tools.PREVIEW_MAX_BYTES or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise ValueError("预览文件无效或超过大小限制")
+            except (OSError, ValueError) as exc:
+                data.pop("preview")
+                data["preview_error"] = str(exc)
+                raw = None
+        if name == "ai_preview" and data.get("preview_error"):
+            raise ToolError("预览失败：" + data["preview_error"])
+        content = [text(json.dumps(data, ensure_ascii=False, indent=1))]
+        if raw is not None:
+            content.append({
+                "type": "image", "mimeType": "image/png",
+                "data": base64.b64encode(raw).decode("ascii"),
+            })
+        return content
 
 
 # ---------------------------------------------------------------------------
@@ -206,11 +271,16 @@ return __AMI.s({ ok: res.count > 0, count: res.count, bounds: res.bounds, warnin
 TEXT_TMPL = Template(r"""
 var d = __AMI.doc();
 var tf = __AMI.withLayer(d, $layer, function () {
-  var t = d.textFrames.add();
+  var t;
+  if ($box_w === null) { t = d.textFrames.add(); }
+  else {
+    var box = d.pathItems.rectangle(__AMI.Y(d, $y), __AMI.X(d, $x), $box_w, $box_h);
+    t = d.textFrames.areaText(box);
+  }
   t.contents = $text;
   return t;
 });
-tf.position = [__AMI.X(d, $x), __AMI.Y(d, $y)];
+if ($box_w === null) { tf.position = [__AMI.X(d, $x), __AMI.Y(d, $y)]; }
 var ca = tf.textRange.characterAttributes;
 ca.size = $size;
 var fontName = $font;
@@ -225,7 +295,7 @@ var op = $opacity;
 if (op !== null) { tf.opacity = op; }
 // 校准：让文字外框的左上角正好落在 (x, y)
 var bb = __AMI.bounds(d, tf);
-if (bb) {
+if (bb && $box_w === null) {
   var pos = tf.position;
   tf.position = [pos[0] + ($x - bb.left), pos[1] + (bb.top - $y)];
   bb = __AMI.bounds(d, tf);
@@ -342,7 +412,19 @@ if (fmt === 'png') {
   d.exportFile(f, ExportType.SVG, os);
   warning = 'Illustrator 的脚本化 SVG 导出会把当前文档关联为该 .svg 文件（文档名随之改变、关闭时不再提示未保存）。要保留可编辑工程，请先 ai_save 存成 .ai。';
 } else if (fmt === 'pdf') {
-  d.saveAs(f, new PDFSaveOptions());
+  var pdf = new PDFSaveOptions(), settings = $pdf;
+  if (settings.preset !== undefined) {
+    var exists = false;
+    for (var i = 0; i < app.PDFPresetsList.length; i++) {
+      if (String(app.PDFPresetsList[i]) === settings.preset) { exists = true; break; }
+    }
+    if (!exists) { throw new Error('找不到 PDF 预设：' + settings.preset); }
+    pdf.pDFPreset = settings.preset;
+  }
+  if (settings.artboards !== undefined) { pdf.artboardRange = settings.artboards; }
+  if (settings.trim !== undefined) { pdf.trimMarks = settings.trim; }
+  if (settings.editable !== undefined) { pdf.preserveEditability = settings.editable; }
+  d.saveAs(f, pdf);
 } else if (fmt === 'ai') {
   d.saveAs(f);
 } else {
@@ -361,6 +443,8 @@ for (i = 0; i < d.pageItems.length && arr.length < cap; i++) {
   arr.push({
     name: String(it.name),
     typename: String(it.typename),
+    layer: String(it.layer.name),
+    group: it.parent.typename === 'GroupItem' ? String(it.parent.name) : null,
     bounds: b
   });
 }
@@ -520,9 +604,15 @@ def h_add_path(a: dict) -> list:
 
 def h_add_text(a: dict) -> list:
     req(a, "text")
+    if (a.get("box_width") is None) != (a.get("box_height") is None):
+        raise ToolError("box_width 和 box_height 必须同时提供")
+    box = [a.get("box_width"), a.get("box_height")]
+    if box[0] is not None and any(type(n) not in (int, float) or not 0 < n <= 16000 for n in box):
+        raise ToolError("文字框尺寸必须大于 0 且不超过 16000 pt")
     body = TEXT_TMPL.substitute(
         text=J(str(a["text"])),
         x=J(num(a, "x", 72)), y=J(num(a, "y", 72)),
+        box_w=J(box[0]), box_h=J(box[1]),
         size=J(num(a, "size", 24)),
         font=J(a.get("font")),
         color=J(a.get("color", "#000000")),
@@ -583,11 +673,24 @@ def h_export(a: dict) -> list:
     if parent:
         os.makedirs(parent, exist_ok=True)
     scale = num(a, "scale", 1.0)
+    pdf = {}
+    if fmt == "pdf":
+        for key, value in {
+            "preset": a.get("pdf_preset"), "artboards": a.get("artboard_range"),
+            "trim": a.get("trim_marks"), "editable": a.get("preserve_editability"),
+        }.items():
+            if value is not None:
+                pdf[key] = value
+        if any(key in pdf and type(pdf[key]) is not bool for key in ("trim", "editable")):
+            raise ToolError("trim_marks 和 preserve_editability 必须是布尔值")
+        if any(key in pdf and type(pdf[key]) is not str for key in ("preset", "artboards")):
+            raise ToolError("pdf_preset 和 artboard_range 必须是字符串")
     body = EXPORT_TMPL.substitute(
         path=J(path.replace("\\", "/")),
         fmt=J(fmt),
         scale_pct=J(round(scale * 100, 2)),
         quality=J(int(num(a, "quality", 90))),
+        pdf=J(pdf),
     )
     data, _meta = ai_bridge.run_jsx(body)
     content = [text(json.dumps(data, ensure_ascii=False, indent=1))]
@@ -638,7 +741,7 @@ def _norm_path(p) -> str:
 
 COLOR_FIELD = {
     "anyOf": [{"type": "string"}, {"type": "object"}],
-    "description": "颜色：'#RRGGBB' 十六进制 / 'none' 表示无 / {r,g,b}（0-255）/ {c,m,y,k}（0-100）/ {gray}（0-1）",
+    "description": "颜色：'#RRGGBB' / 'none' / {r,g,b}（0-255）/ {c,m,y,k}（0-100）/ {gray} / {swatch,tint?} / {gradient}",
 }
 
 
@@ -772,11 +875,11 @@ TOOL_DEFS = [
     },
     {
         "name": "ai_add_path",
-        "description": "用 SVG path 数据画任意形状（支持 M/L/H/V/C/S/Q/T/Z，大小写相对/绝对都行）。圆弧 A 命令暂不支持（会退化成直线并提示，圆可用 ai_add_ellipse）。坐标系与文档一致：左上角原点、y 向下。",
+        "description": "用 SVG path 数据画可编辑的矢量路径。支持 M/L/H/V/C/S/Q/T/A/Z 及对应的相对命令。A/a 椭圆弧转换为三次贝塞尔曲线。坐标系与文档一致：左上角原点、y 向下。",
         "inputSchema": {
             "type": "object",
             "properties": dict({
-                "d": {"type": "string", "description": "SVG path 数据，例如 'M 0 0 L 100 0 L 50 80 Z'"},
+                "d": {"type": "string", "description": "SVG path 数据，例如 'M 10 50 A 40 25 0 0 1 90 50'"},
             }, **_style_props()),
             "required": ["d"],
         },
@@ -791,6 +894,8 @@ TOOL_DEFS = [
                 "x": {"type": "number", "description": "x，默认 72"},
                 "y": {"type": "number", "description": "y，默认 72"},
                 "size": {"type": "number", "description": "字号（pt），默认 24"},
+                "box_width": {"type": "number", "description": "区域文字框宽度（pt），和 box_height 一起填写"},
+                "box_height": {"type": "number", "description": "区域文字框高度（pt），和 box_width 一起填写"},
                 "font": {"type": "string", "description": "PostScript 字体名（如 'MicrosoftYaHei'），不填用当前默认字体"},
                 "color": dict(COLOR_FIELD, description="文字颜色，默认 '#000000'。" + COLOR_FIELD["description"]),
                 "opacity": {"type": "number", "description": "不透明度 0-100"},
@@ -878,6 +983,10 @@ TOOL_DEFS = [
                 "scale": {"type": "number", "description": "导出缩放倍数，默认 1"},
                 "quality": {"type": "number", "description": "JPG 质量 1-100，默认 90"},
                 "preview": {"type": "boolean", "description": "PNG/JPG 是否把图片内嵌返回，默认 true"},
+                "pdf_preset": {"type": "string", "description": "PDF 预设名，通过 ai_print 查看"},
+                "artboard_range": {"type": "string", "description": "PDF 画板范围，从 1 开始，例如 '1,3-4'"},
+                "trim_marks": {"type": "boolean", "description": "PDF 裁切标记"},
+                "preserve_editability": {"type": "boolean", "description": "PDF 是否保留 Illustrator 编辑能力"},
             },
             "required": ["path"],
         },
@@ -893,7 +1002,7 @@ TOOL_DEFS = [
             "required": ["code"],
         },
     },
-]
+] + layout_tools.TOOLS
 
 HANDLERS = {
     "ai_status": h_status,
@@ -922,9 +1031,11 @@ HANDLERS = {
 def call_tool(name: str, args: dict):
     """执行工具，返回 (content, is_error)。测试脚本也用这个入口。"""
     fn = HANDLERS.get(name)
-    if fn is None:
+    if fn is None and name not in layout_tools.SCHEMAS:
         return [text("未知工具：%s" % name)], True
     try:
+        if fn is None:
+            return h_layout(name, args or {}), False
         return fn(args or {}), False
     except ToolError as e:
         return [text(str(e))], True
@@ -947,8 +1058,8 @@ INSTRUCTIONS = (
     "Adobe Illustrator 矢量图工具（adobe-ai-mcp）。建议流程："
     "ai_status 探状态 → ai_new_document 新建画板 → 用 ai_add_rect / ai_add_ellipse / "
     "ai_add_polygon / ai_add_star / ai_add_line / ai_add_path / ai_add_text 画内容 → "
-    "ai_export 导出 png 直接看效果 → 不满意用 ai_set_style / ai_transform / ai_delete 修改。"
-    "坐标系：原点在画板左上角，y 轴向下，单位 pt。给对象起 name 方便后续定位。"
+    "用 ai_layers / ai_groups / ai_arrange 整理版式，ai_preview 检查画面再修改。"
+    "用 ai_artboards 切换画板，坐标以当前画板左上角为原点，y 轴向下，单位 pt。建议给对象起唯一 name。"
 )
 
 

@@ -1,11 +1,13 @@
-# adobe-ai-mcp · Adobe Illustrator MCP
+# adobe-ai-mcp 1.1.0 · Adobe Illustrator MCP
 
 让 Claude / Codex / 任何支持 MCP 的 AI 助手，直接用 ExtendScript 在 Adobe Illustrator 里画矢量图。
 
 - 画矩形、椭圆、多边形、星形、直线、任意 SVG 路径、文字
 - 改样式（填充/描边/线宽/不透明度）、移动、缩放、旋转、删除
+- 管理图层与多画板、编组和剪切蒙版、对齐分布、路径查找器
+- 全局工艺色、专色、渐变、区域文字、段落与字符样式、转曲、图形样式和实时效果
 - 打开 / 保存 / 关闭文档，导出 PNG / JPG / SVG / PDF / AI
-- 导出 PNG 时会把图片直接内嵌返回，AI 画完能"看见"自己的作品
+- 随时预览当前或指定画板，排版工具可在同一次调用返回修改后的画面
 - 兜底工具 `ai_run_script`：直接跑任意 ExtendScript
 
 **零第三方依赖**：Python 标准库 + 系统自带的 Windows PowerShell。
@@ -17,8 +19,8 @@
 AI 助手(Codex/Claude)
    │  MCP stdio（换行分隔 JSON-RPC）
    ▼
-server.py（Python，20 个工具）
-   │  写临时 .jsx → 起 PowerShell
+server.py（Python，30 个工具）
+   │  写临时 .jsx → 持久 PowerShell 进程
    ▼
 scripts/com_bridge.ps1
    │  COM 连接 Illustrator（GetActiveObject / CreateInstance）
@@ -34,7 +36,7 @@ Adobe Illustrator → app.DoJavaScript(jsx) → 结果写回 → 解析 JSON
 
 ## 安装与配置
 
-克隆或拷贝本目录到任意位置，然后按你的客户端挑一种配置（把路径换成你的实际路径）。
+在 Windows 解压 ZIP，或将此目录复制到固定位置。保留目录结构，然后按客户端配置，把示例路径替换为解压后 `server.py` 的完整路径。原先已经配置了 `adobe_ai` 时，更新该条目的路径即可。重启客户端后，可调用 `ai_status` 验证连接。
 
 **Codex**（`~/.codex/config.toml`）：
 
@@ -77,7 +79,7 @@ claude mcp add adobe-ai -- python C:/Users/you/adobe-ai-mcp/server.py
 | `ai_add_polygon` | 正多边形，(cx, cy)=中心，radius=外接半径 |
 | `ai_add_star` | 多角星，外半径/内半径/角数 |
 | `ai_add_line` | 直线段 |
-| `ai_add_path` | SVG path 数据画任意形状（M/L/H/V/C/S/Q/T/Z，相对绝对都行） |
+| `ai_add_path` | 用 SVG path 数据画可编辑路径（M/L/H/V/C/S/Q/T/A/Z，支持绝对和相对命令） |
 | `ai_add_text` | 文字（字体名可在 `ai_list_fonts` 里查） |
 | `ai_set_style` | 改填充/描边/线宽/不透明度（按名字或当前选中） |
 | `ai_transform` | 平移/缩放/旋转 |
@@ -87,12 +89,20 @@ claude mcp add adobe-ai -- python C:/Users/you/adobe-ai-mcp/server.py
 | `ai_open` / `ai_save` / `ai_close_document` | 文档三件套 |
 | `ai_export` | 导出 png / jpg / svg / pdf / ai，PNG/JPG 默认内嵌返回 |
 | `ai_run_script` | 直接执行任意 ExtendScript 兜底 |
+| `ai_layers` / `ai_groups` | 图层树、移动对象、编组和剪切蒙版 |
+| `ai_arrange` / `ai_pathfinder` | 按可见外框对齐及等距分布。对闭合路径做联集、减去顶层、交集或排除 |
+| `ai_artboards` | 列出、新建、切换、改名、调整尺寸和移除画板 |
+| `ai_palette` | 全局工艺色、专色、线性或径向渐变 |
+| `ai_text_format` | 定义及应用字符/段落样式，设字号字距行距、段间距和对齐，转曲 |
+| `ai_appearance` | 应用或叠加图形样式，追加实时圆角或高斯模糊 |
+| `ai_print` | 检查文档色彩模式、设叠印和栅格效果分辨率、列出 PDF 预设 |
+| `ai_preview` | 直接返回指定或当前画板的 PNG，最长边默认 540 px |
 
 ## 坐标系与颜色
 
-- 原点在**画板左上角**，x 向右，y **向下**，单位是点（pt，72pt = 1 英寸）
+- 原点在**当前画板左上角**，x 向右，y **向下**，单位是点（pt，72pt = 1 英寸）。用 `ai_artboards` 激活另一画板后，坐标随之切换。
 - mm/cm/in 只在 `ai_new_document` 里做换算；之后一律用 pt
-- 颜色写法：`"#RRGGBB"` / `"none"` / `{"r":255,"g":0,"b":0}` / `{"c":0,"m":100,"y":100,"k":0}` / `{"gray":0.5}`
+- 颜色写法：`"#RRGGBB"` / `"none"` / `{"r":255,"g":0,"b":0}` / `{"c":0,"m":100,"y":100,"k":0}` / `{"gray":0.5}` / `{"swatch":"Meridian Pine","tint":80}` / `{"gradient":"Horizon"}`
 - 给对象起 `name`，之后 `ai_set_style`、`ai_transform`、`ai_delete` 就能精准点名
 
 ## 使用示例（跟 AI 说）
@@ -108,16 +118,22 @@ AI 会依次调 `ai_new_document` → `ai_add_rect` → `ai_add_ellipse` → `ai
 `examples/make_artwork.py` 全程走 MCP 协议画了一张复古日落海报（1200×750，53 个矢量对象），
 产出 `artwork_retro_sunset.png`（2x）/ `.svg` / `.ai` 三件套；`tests/` 下两个烟测脚本分别验证桥接层与 MCP 协议全链路。
 
+`python tests/test_layout.py --output <目录>` 会用 MCP 制作双画板品牌样张和 CMYK 校样，验证 Pathfinder、剪切蒙版、对齐分布及画板预览。流程中可把 `preview:true` 加到结构调整工具，同一条调用会回传画面。区域文字通过 `ai_add_text` 同时提供 `box_width` 和 `box_height` 创建。
+
+Windows ZIP 内的 `examples/meridian/` 提供可编辑双画板源文件、两张 MCP 预览和单页 CMYK 校样。
+
 ![复古日落海报](examples/artwork_retro_sunset.png)
 
 ## 注意事项
 
-- **首次调用会启动 Illustrator**：约 1 分钟，耐心等；之后调用通常 1-3 秒
+- **冷启动**包括启动 Illustrator 或连接已有应用。后续请求复用 COM 连接。
 - Illustrator 里如果有模态弹窗（未保存提示等），脚本会卡住，先处理弹窗
 - 建议**串行调用**工具，避免多路 COM 挤在一起
-- SVG 路径的圆弧命令 `A` 暂不支持，会退化为直线并给出提醒（圆用 `ai_add_ellipse`）
+- SVG 路径的 `A/a` 椭圆弧会拆成可编辑的三次贝塞尔曲线，每段最多跨 90°。例如 `M 10 50 A 40 25 0 0 1 90 50` 会画出一条半椭圆。
 - **SVG 导出的坑**：Illustrator 的脚本化 SVG 导出会把当前文档关联为该 .svg 文件（文档名改变、关闭时不再提示保存）——这是 Illustrator 自身行为，工具会在返回里给出 warning；要保留可编辑工程，先 `ai_save` 存成 `.ai`
-- `ai_export` 的 PNG/JPG 裁剪的是第一个画板
+- `ai_export` 的 PNG/JPG 使用当前画板。PDF 可设 `pdf_preset`、`artboard_range`、`trim_marks`、`preserve_editability`。先保存可编辑 AI，PDF 的 Save As 会切换文档关联。
+- Illustrator 2026 30.2.1 的脚本导出实测未应用自定义出血偏移。本工具提供裁切标记，带出血的交付应通过 Illustrator PDF 对话框核对。
+- 外观支持图形样式的应用、叠加和指定实时效果。外观面板的任意属性逐层读取与重排由 Illustrator UI 处理。
 - 字体要用 PostScript 名（如 `MicrosoftYaHei`、`SourceHanSansSC-Regular`），先 `ai_list_fonts` 查
 
 ## 许可证

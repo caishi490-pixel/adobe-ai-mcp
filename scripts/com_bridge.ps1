@@ -5,70 +5,79 @@
 #   { ok: false, code: "not_running"|"not_installed"|"launch_timeout"|"com_error"|"error",
 #     wasRunning: bool, retries: int, error: "..." }
 # ASCII-only on purpose: PowerShell 5.1 reads BOM-less .ps1 as ANSI.
-param(
-  [Parameter(Mandatory=$true)][string]$JsxPath,
-  [Parameter(Mandatory=$true)][string]$OutPath,
-  [switch]$Launch
-)
+param([string]$JsxPath, [string]$OutPath, [switch]$Launch, [switch]$Persistent)
 $ErrorActionPreference = 'Stop'
+$script:IllustratorApp = $null
 
-function Write-Result($obj) {
+function Write-Result($path, $obj) {
   $json = $obj | ConvertTo-Json -Depth 8 -Compress
-  [System.IO.File]::WriteAllText($OutPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+  [System.IO.File]::WriteAllText($path, $json, (New-Object System.Text.UTF8Encoding($false)))
 }
 
-$wasRunning = $false
-$retries = 0
-
-try {
-  $progId = 'Illustrator.Application'
-  $type = [System.Type]::GetTypeFromProgID($progId)
-  if ($null -eq $type) {
-    Write-Result @{ ok = $false; code = 'not_installed'; error = 'Adobe Illustrator is not installed (ProgID not found).' }
-    exit 0
-  }
-
-  $app = $null
+function Invoke-Illustrator($sourcePath, $outputPath, [bool]$mayLaunch) {
+  $wasRunning = $true
   try {
-    $app = [System.Runtime.InteropServices.Marshal]::GetActiveObject($progId)
-    $wasRunning = $true
+    if ($null -eq $script:IllustratorApp) {
+      $progId = 'Illustrator.Application'
+      $type = [System.Type]::GetTypeFromProgID($progId)
+      if ($null -eq $type) {
+        Write-Result $outputPath @{ ok = $false; code = 'not_installed'; error = 'Adobe Illustrator is not installed (ProgID not found).' }
+        return
+      }
+      try {
+        $script:IllustratorApp = [System.Runtime.InteropServices.Marshal]::GetActiveObject($progId)
+      } catch {
+        $wasRunning = $false
+        if (-not $mayLaunch) {
+          Write-Result $outputPath @{ ok = $false; code = 'not_running'; wasRunning = $false; error = 'Illustrator is not running.' }
+          return
+        }
+        $script:IllustratorApp = [System.Activator]::CreateInstance($type)
+        $deadline = (Get-Date).AddSeconds(120)
+        $ready = $false
+        while (-not $ready -and (Get-Date) -lt $deadline) {
+          try { $null = $script:IllustratorApp.Documents.Count; $ready = $true } catch { Start-Sleep -Milliseconds 1000 }
+        }
+        if (-not $ready) {
+          $script:IllustratorApp = $null
+          Write-Result $outputPath @{ ok = $false; code = 'launch_timeout'; wasRunning = $false; error = 'Illustrator did not become ready within 120 seconds.' }
+          return
+        }
+        Start-Sleep -Seconds 2
+      }
+    }
+
+    $jsx = [System.IO.File]::ReadAllText($sourcePath, [System.Text.Encoding]::UTF8)
+    $r = $script:IllustratorApp.DoJavaScript($jsx)
+    Write-Result $outputPath @{ ok = $true; wasRunning = $wasRunning; retries = 0; result = [string]$r }
   } catch {
-    if (-not $Launch) {
-      Write-Result @{ ok = $false; code = 'not_running'; wasRunning = $false; error = 'Illustrator is not running.' }
-      exit 0
+    $msg = $_.Exception.Message
+    $baseException = $_.Exception.GetBaseException()
+    $code = 'error'
+    # RPC disconnects invalidate the cached reference. Never replay a script
+    # that may already have changed the document.
+    if ($baseException -is [System.Runtime.InteropServices.COMException]) {
+      $code = 'com_error'
+      if ($baseException.HResult -in @(-2147417848, -2147023174, -2147418105, -2147417846)) {
+        $script:IllustratorApp = $null
+      }
     }
-    $app = [System.Activator]::CreateInstance($type)
-    $deadline = (Get-Date).AddSeconds(120)
-    $ready = $false
-    while (-not $ready -and (Get-Date) -lt $deadline) {
-      try { $null = $app.Documents.Count; $ready = $true } catch { Start-Sleep -Milliseconds 2000 }
-    }
-    if (-not $ready) {
-      Write-Result @{ ok = $false; code = 'launch_timeout'; wasRunning = $false; error = 'Illustrator did not become ready within 120 seconds.' }
-      exit 0
-    }
-    Start-Sleep -Seconds 2
+    Write-Result $outputPath @{ ok = $false; code = $code; wasRunning = $wasRunning; error = $msg }
   }
+}
 
-  $jsx = [System.IO.File]::ReadAllText($JsxPath, [System.Text.Encoding]::UTF8)
-
-  $maxAttempts = 1
-  if (-not $wasRunning) { $maxAttempts = 3 }
-  for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-    try {
-      $r = $app.DoJavaScript($jsx)
-      Write-Result @{ ok = $true; wasRunning = $wasRunning; retries = ($attempt - 1); result = [string]$r }
-      exit 0
-    } catch {
-      if ($attempt -ge $maxAttempts) { throw }
-      $retries = $attempt
-      Start-Sleep -Seconds 4
-    }
-  }
-} catch {
-  $msg = $_.Exception.Message
-  $code = 'error'
-  if ($_.Exception -is [System.Runtime.InteropServices.COMException]) { $code = 'com_error' }
-  try { Write-Result @{ ok = $false; code = $code; wasRunning = $wasRunning; retries = $retries; error = $msg } } catch { }
+if (-not $Persistent) {
+  if (-not $JsxPath -or -not $OutPath) { throw 'JsxPath and OutPath are required.' }
+  Invoke-Illustrator $JsxPath $OutPath $Launch.IsPresent
   exit 0
+}
+
+while ($null -ne ($line = [Console]::ReadLine())) {
+  try {
+    $job = ConvertFrom-Json -InputObject $line
+    Invoke-Illustrator $job.source $job.output ([bool]$job.launch)
+    [Console]::WriteLine('done')
+  } catch {
+    [Console]::WriteLine('failed')
+  }
 }
